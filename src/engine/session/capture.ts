@@ -165,7 +165,14 @@ export class PeriodicCapture {
       throw Error('请等待上一条周期采样结束');
     if (active.arch === 'RISCV_RV32' && !active.rv?.periodic)
       throw Error('调试器不支持连续周期采样');
-    const source = adaptive && active.arch === 'ARM_CORTEX_M'
+    // The optional J-Link backend reads memory synchronously through the
+    // session; it does not implement the ProbeX firmware STRICT_DUMP stream.
+    // Host polling uses the same ARM MEM_READ path and keeps SignalWave usable
+    // at the link-dependent rate without pretending probe-side capture exists.
+    const jlinkArm = active.arch === 'ARM_CORTEX_M' && this.session?.firmware?.profileId === 7;
+    const source = jlinkArm
+      ? 'host'
+      : adaptive && active.arch === 'ARM_CORTEX_M'
       ? armScopeSource(active.kind, active.clockHz, regions, periodUs) : 'probe';
     const tag = this.allocTag();
     const payload =

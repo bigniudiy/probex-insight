@@ -60,6 +60,7 @@ Both clients use the same debug and programming algorithms. Each manages its own
 | Source files | On-demand lookup in authorized directories | Grant access to source files manually |
 | GDB / MCP | Live local services | The [optional bridge](docs/web-parity.md) exposes read-only snapshots of halted RV32 targets. No execution control or writes |
 
+- **J-Link (Desktop)**. No separate SEGGER installation is required: probe control, debugging and memory access always use the native USB/TCP J-Link protocol directly (ARM Cortex-M SWD), without a SEGGER middleware in the data path. The app bundles `libjlinkarm` so Flash programming/chip erase can temporarily hand the probe over to SEGGER's device database and native Flash download algorithms, then restore the direct session; if the library/device entry is unavailable or the handover is disabled, Flash uses the direct protocol and the built-in Flash flow. See [the J-Link backend](docs/jlink.md) for current limits.
 - **GDB downloads**. Desktop [`vFlash`](docs/gdb-vflash.md) is off by default. It works only with supported HPM XPI profiles and cannot be combined with GDB XPI software breakpoints. HPM5100EVK has passed hardware tests. Other supported profiles are experimental.
 - **Shared sessions**. Panels share the workbench’s probe session. Some operations require exclusive access. Stop GDB before starting SystemView capture. Stopping [MCP](docs/desktop-mcp.md) or cancelling a run cannot halt hardware in an emergency or undo commands already sent.
 
@@ -160,6 +161,7 @@ npm run build:web
 - [GDB `vFlash` Downloads & HPM XPI Breakpoints](docs/gdb-vflash.md)
 - [WebUI Builds, Read-Only Bridge & Parity Tests (Chinese)](docs/web-parity.md)
 - [Hardware Verification Guide](docs/hardware-verification.md)
+- [SEGGER J-Link Debug Backend (Chinese)](docs/jlink.md)
 - [System Architecture Overview](docs/architecture.md)
 - [Desktop Debug Command & State Machine Spec](docs/debug-command-order.md)
 - [Contributing Guide](CONTRIBUTING.md)

@@ -739,4 +739,6 @@ export const workspaceEnglish = {
     'Decode serial bytes as SWO/ITM frames into the SWO view (enable when SWO is bridged to a UART port).',
   'SWO 解码': 'SWO decode',
   'SWO 解码: 开': 'SWO decode: on',
+  'J-Link 网络地址': 'J-Link network address',
+  移除: 'Remove',
 } as const;

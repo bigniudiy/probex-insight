@@ -422,7 +422,7 @@ export interface ChipTargetProfile {
 
 export interface ProbeXUsbDeviceInfo {
   id: string;
-  source: 'webusb' | 'tauri-usb';
+  source: 'webusb' | 'tauri-usb' | 'jlink-usb';
   vid: number;
   pid: number;
   serialNumber: string;

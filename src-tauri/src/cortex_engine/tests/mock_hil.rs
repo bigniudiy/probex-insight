@@ -50,6 +50,10 @@ struct MockState {
     ram: HashMap<u32, u8>,
     regs: [u32; 128],
     primask: u32,
+    maskints: bool,
+    c_step: bool,
+    irq_pending: bool,
+    irq_taken: usize,
     halted: bool,
     debug_enabled: bool,
     dfsr: u32,
@@ -99,6 +103,10 @@ impl Default for MockState {
             ram: HashMap::new(),
             regs: [0; 128],
             primask: 0,
+            maskints: false,
+            c_step: false,
+            irq_pending: false,
+            irq_taken: 0,
             halted: false,
             debug_enabled: false,
             dfsr: 0,
@@ -150,6 +158,10 @@ impl MockState {
             ram: HashMap::new(),
             regs: [0; 128],
             primask: 0,
+            maskints: false,
+            c_step: false,
+            irq_pending: false,
+            irq_taken: 0,
             halted: false,
             debug_enabled: false,
             dfsr: 0,
@@ -230,6 +242,15 @@ impl MockState {
             }
             if self.halted {
                 dhcsr |= (1 << 17) | (1 << 16);
+                if !self.c_step {
+                    dhcsr |= 1 << 1;
+                }
+            }
+            if self.maskints {
+                dhcsr |= 1 << 3;
+            }
+            if self.c_step {
+                dhcsr |= 1 << 2;
             }
             if self.reset_st {
                 dhcsr |= 1 << 25;
@@ -284,12 +305,25 @@ impl MockState {
             let value = le32(data, 0);
             if value & 1 != 0 {
                 self.debug_enabled = true;
+                self.maskints = value & 8 != 0;
+                // C_STEP stays set after a completed hardware step until a
+                // later halt write clears it, like the real DHCSR.
+                self.c_step = value & 4 != 0;
             }
             if value & 2 != 0 {
                 self.halted = true;
             } else if value & 4 != 0 && self.halted {
-                self.regs[15] += 2;
-                self.dfsr = 1;
+                // A configurable interrupt pending during a step preempts the
+                // instruction unless C_MASKINTS was set for the step.
+                if self.irq_pending && !self.maskints {
+                    self.irq_pending = false;
+                    self.irq_taken += 1;
+                    self.regs[15] = 0x0000_0200;
+                    self.dfsr = 0x10;
+                } else {
+                    self.regs[15] += 2;
+                    self.dfsr = 1;
+                }
             } else if self.debug_enabled {
                 self.run_loader();
             }
@@ -1826,6 +1860,47 @@ fn completed_step_does_not_resume_or_change_interrupt_mask() {
     assert_eq!(completed_step_control(0x3000f), Some(0xa05f000b));
     for status in [0x30003, 0x2030007, 0xb0007, 0x10005] {
         assert_eq!(completed_step_control(status), None);
+    }
+}
+
+#[test]
+fn single_step_defers_pending_interrupts_and_restores_mask_state() {
+    for masked_before in [false, true] {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut arm = probex_cortex::programmer::Arm::from_wire(
+            Box::new(CortexWireBridge::new(MockFirmware {
+                state: state.clone(),
+            })),
+            1_000_000,
+            ArmLink::Swd,
+            0,
+            None,
+        );
+        {
+            let mut m = state.lock().unwrap();
+            m.debug_enabled = true;
+            m.halted = true;
+            m.regs[15] = FLASH_START;
+            m.maskints = masked_before;
+            m.irq_pending = true;
+            m.dfsr = 1;
+        }
+        let cause = step_core(&mut arm).unwrap();
+        let mut m = state.lock().unwrap();
+        assert_eq!(cause, 1);
+        assert_eq!(
+            m.regs[15],
+            FLASH_START + 2,
+            "step must retire one instruction"
+        );
+        assert_eq!(m.irq_taken, 0, "pending IRQ must not preempt the step");
+        assert!(m.irq_pending, "pending IRQ stays pending until resume");
+        assert_eq!(m.maskints, masked_before, "caller mask state is restored");
+        let expected_dhcsr = 0x30003u32 | if masked_before { 8 } else { 0 };
+        assert_eq!(
+            u32::from_le_bytes(m.read_memory(DHCSR, 4).try_into().unwrap()),
+            expected_dhcsr
+        );
     }
 }
 

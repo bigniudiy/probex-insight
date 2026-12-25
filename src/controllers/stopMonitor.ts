@@ -66,7 +66,8 @@ function observeSession() {
   const lost = (error: unknown) => {
     if (cancelled || client !== telemetryBus.probexClient || !client.isConnected() ||
         client.getSession()?.activeTransport !== sess?.activeTransport || useSessionStore.getState().isFlashing ||
-        telemetryBus.controlPending || telemetryBus.switchingCore || hasFlashRun(client)) return;
+        telemetryBus.controlPending || telemetryBus.executingStep ||
+        telemetryBus.switchingCore || hasFlashRun(client)) return;
     cancelled = true;
     useUiStore.getState().setConfirmDownload(null);
     useDebugStore.setState({status: 'uncertain', disconnectedSnapshot: useDebugStore.getState().snapshot});
@@ -78,10 +79,14 @@ function observeSession() {
     const check = async () => {
       const epoch = telemetryBus.controlEpoch;
       if (!cancelled && !client.getSession()?.streaming && !telemetryBus.controlPending &&
-          !telemetryBus.switchingCore && !hasFlashRun(client) && !flashBusy(client)) {
+          !telemetryBus.executingStep && !telemetryBus.switchingCore &&
+          !hasFlashRun(client) && !flashBusy(client)) {
         try {
           const stop = await client.pollTargetHalted();
-          if (!cancelled && epoch === telemetryBus.controlEpoch && !stop.halted)
+          // A source step can temporarily run the target (call overstep) and
+          // end in a halted state; never flip the UI to running beneath it.
+          if (!cancelled && epoch === telemetryBus.controlEpoch &&
+              !telemetryBus.executingStep && !stop.halted)
             useDebugStore.getState().setStatus('running');
         } catch (error) {
           if (epoch === telemetryBus.controlEpoch) lost(error);
@@ -96,10 +101,12 @@ function observeSession() {
     let evaluating = false;
     let polling = true;
     try {
-      if (cancelled || flashBusy(client) || telemetryBus.switchingCore || client.getSession()?.streaming || !client.isConnected()) return;
+      if (cancelled || flashBusy(client) || telemetryBus.switchingCore || telemetryBus.executingStep ||
+          telemetryBus.controlPending || client.getSession()?.streaming || !client.isConnected()) return;
       const epoch = telemetryBus.controlEpoch;
       const current = () => !cancelled && client === telemetryBus.probexClient &&
         telemetryBus.controlEpoch === epoch && useDebugStore.getState().status === 'running' &&
+        !telemetryBus.executingStep && !telemetryBus.controlPending &&
         !useSessionStore.getState().isFlashing && useFirmwareStore.getState().elf === elf;
       const original = useDebugStore.getState().breakpoints;
       const native = !hasFlashRun(client) && !gdbServerRunning && client.supportsCapture('monitor');

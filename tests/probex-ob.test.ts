@@ -1515,6 +1515,34 @@ test('FreeRTOS ABI uses DWARF offsets and rejects incompatible lists and unquali
   assert.equal(savedFrameAbi('esp32c3','freertos',port),undefined);
 });
 
+test('source step over keeps going after a call earlier on the same line', async () => {
+  const elf = buildRiscvRv32gcbDemoElf();
+  const client = new ProbeXSessionClient(new ProbeXTauriUsbTransport(), callbacks);
+  const base = {...elf.instructions[0]!,address:0x100,size:4 as const,sourceFile:'main.c',sourceLine:9,mnemonic:'addi',operands:'a0,a0,1'};
+  const call = {...base,address:0x104,mnemonic:'jal',operands:'ra,0x20'};
+  const branch = {...base,address:0x108,mnemonic:'bne',operands:'a0,a1,0x10'};
+  const more = {...base,address:0x10c,mnemonic:'addi'};
+  const next = {...base,address:0x110,sourceLine:10,mnemonic:'addi'};
+  const image = {
+    ...elf,nativeImageId:undefined,instructions:[base,call,branch,more,next],
+    // `if (foo())` emits more than one DWARF statement on the same source line.
+    dwarfStatements:[0x100,0x10c,0x110],
+  };
+  const pc = 0x100;
+  let executed = pc;
+  client.step = async () => ({pc: executed += 4});
+  let temp: number[] = [];
+  client.runToTemporaryBreakpoint = async target => {
+    temp.push(target);
+    // Stepping over the call resumes at the instruction after it.
+    executed = target;
+    return {pc: target};
+  };
+  const result = await client.stepSourceOver(image, pc, false, false);
+  assert.equal(result.pc, 0x110, 'one Step Over finishes the whole condition line');
+  assert.deepEqual(temp, [0x108], 'the call is overstepped with a temporary breakpoint');
+});
+
 test('compatibility source stepping distinguishes into, over and a non-link jump', async () => {
   const elf = buildRiscvRv32gcbDemoElf();
   const client = new ProbeXSessionClient(new ProbeXTauriUsbTransport(),callbacks);

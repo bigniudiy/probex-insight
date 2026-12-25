@@ -8,6 +8,7 @@ import {
 } from '../probexProtocol';
 import { ProbeXUsbDeviceInfo } from '../../types/debugger';
 import type { ProbeXConnectionLink, IProbeXFrameTransport, TauriInternalsLike } from '../probeTypes';
+import { jlinkNetworkEndpoints } from '../jlinkTarget';
 
 // ============================================================================
 // 1. Real WebUSB WinUSB Transport (VID 0x34B7, PID 0x8003, IF 0, OUT 0x02 / IN 0x81)
@@ -84,7 +85,9 @@ export async function listProbeXUsbDevices(): Promise<ProbeXUsbDeviceInfo[]> {
         vid: PROBEX_USB_VID,
         pid: PROBEX_USB_PID,
       });
+      const seen = new Set<string>();
       for (const d of nativeList) {
+        seen.add(d.serial_number);
         results.push({
           id: `tauri-${d.serial_number}`,
           source: 'tauri-usb',
@@ -93,6 +96,44 @@ export async function listProbeXUsbDevices(): Promise<ProbeXUsbDeviceInfo[]> {
           serialNumber: d.serial_number,
           productName: d.product_name,
           manufacturerName: d.manufacturer_name,
+        });
+      }
+      try {
+        const jlinkList = await tauri.invoke<
+          Array<{
+            serial_number: string;
+            product_name: string;
+            manufacturer_name: string;
+            firmware_version: string;
+          }>
+        >('probex_jlink_list_devices');
+        for (const d of jlinkList) {
+          if (seen.has(d.serial_number)) continue;
+          seen.add(d.serial_number);
+          results.push({
+            id: `jlink-${d.serial_number}`,
+            source: 'jlink-usb',
+            vid: 0x1366,
+            pid: 0,
+            serialNumber: d.serial_number,
+            productName: d.product_name,
+            manufacturerName: d.manufacturer_name || 'SEGGER',
+          });
+        }
+      } catch {
+        // J-Link software is optional; ProbeX probes remain available without it.
+      }
+      for (const endpoint of jlinkNetworkEndpoints()) {
+        if (seen.has(endpoint.serial)) continue;
+        seen.add(endpoint.serial);
+        results.push({
+          id: `jlink-${endpoint.serial}`,
+          source: 'jlink-usb',
+          vid: 0x1366,
+          pid: 0,
+          serialNumber: endpoint.serial,
+          productName: `SEGGER J-Link (IP ${endpoint.host})`,
+          manufacturerName: 'SEGGER',
         });
       }
       return results;

@@ -51,6 +51,7 @@ import {
 import { ProbeXDiscoveredSession } from '../engine/probexClient';
 import { FlashProgress } from '../engine/flashProgrammer';
 import { cancelCortexProgram } from '../engine/cortexEngine';
+import { addJLinkNetworkEndpoint, jlinkNetworkEndpoints, removeJLinkNetworkEndpoint } from '../engine/jlinkTarget';
 
 export type ProbeXQuickAction =
   'halt' | 'resume' | 'step' | 'reset' | 'read-regs' | 'read-mem' | 'read-fault' | 'poll-rtt';
@@ -99,6 +100,7 @@ interface ProbeBridgeViewProps {
   onRunInitScript: (script: string) => Promise<InitScriptLineResult[]>;
   gpioPins: GpioPinState[];
   onToggleGpioPin: (pin: number) => void;
+  onScanProbes: () => void;
 }
 
 type TemplateTab =
@@ -167,6 +169,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   onRunInitScript,
   gpioPins,
   onToggleGpioPin,
+  onScanProbes,
 }) => {
   const tr = useWorkspaceText();
   const selectedChip = useMemo(() => supportedTarget(selectedChipId), [selectedChipId]);
@@ -265,6 +268,25 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const [rawOpcode, setRawOpcode] = useState<string>('0x0B');
   const [rawAux, setRawAux] = useState<string>('0x00');
   const [rawPayloadHex, setRawPayloadHex] = useState<string>('');
+  const [jlinkIpDraft, setJlinkIpDraft] = useState('');
+  const [jlinkNetwork, setJlinkNetwork] = useState(() => jlinkNetworkEndpoints());
+  const [jlinkIpError, setJlinkIpError] = useState<string | null>(null);
+  const addJlinkIp = () => {
+    try {
+      addJLinkNetworkEndpoint(jlinkIpDraft);
+      setJlinkNetwork(jlinkNetworkEndpoints());
+      setJlinkIpDraft('');
+      setJlinkIpError(null);
+      onScanProbes();
+    } catch (error) {
+      setJlinkIpError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  const removeJlinkIp = (serial: string) => {
+    removeJLinkNetworkEndpoint(serial);
+    setJlinkNetwork(jlinkNetworkEndpoints());
+    onScanProbes();
+  };
 
   const { selectedKind, selectedFreqHz, choose, transports, freqChoices, needsChoice,
     activeTransportRecord, preselect, preference, connecting } = useLinkSettings();
@@ -355,6 +377,59 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
             </div>
           </div>
           <TargetPicker value={selectedChipId} disabled={isFlashing || connecting || !!probexSession} onChange={onSelectChip}/>
+          {probe.hostEnvironment === 'tauri' && (
+            <div className="rounded border border-oz-border bg-oz-canvas/40 px-3 py-2 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <label htmlFor="jlink-ip-address" className="text-xs text-oz-muted shrink-0">
+                  {tr('J-Link 网络地址')}
+                </label>
+                <Input
+                  id="jlink-ip-address"
+                  value={jlinkIpDraft}
+                  onChange={(event) => {
+                    setJlinkIpDraft(event.target.value);
+                    if (jlinkIpError) setJlinkIpError(null);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      addJlinkIp();
+                    }
+                  }}
+                  className="w-48"
+                  placeholder="192.168.1.34:19020"
+                  disabled={connecting || isFlashing || !!probexSession}
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={connecting || isFlashing || !!probexSession || !jlinkIpDraft.trim()}
+                  onClick={addJlinkIp}
+                >
+                  {tr('添加')}
+                </Button>
+                {jlinkNetwork.map((endpoint) => (
+                  <span
+                    key={endpoint.serial}
+                    className="inline-flex items-center gap-1 rounded bg-oz-surface px-2 py-1 text-xs font-mono text-oz-secondary"
+                  >
+                    {endpoint.display}
+                    <button
+                      type="button"
+                      className="text-oz-muted hover:text-oz-text disabled:opacity-40"
+                      aria-label={`${tr('移除')} ${endpoint.display}`}
+                      title={tr('移除')}
+                      disabled={connecting || isFlashing || !!probexSession}
+                      onClick={() => removeJlinkIp(endpoint.serial)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+              {jlinkIpError && <div className="text-xs text-oz-danger-text">{jlinkIpError}</div>}
+            </div>
+          )}
           <div className="flex flex-wrap items-end gap-3">
             {(probexSession || preselect) && (
               <>

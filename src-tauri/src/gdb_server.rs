@@ -514,18 +514,27 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
             arm_resume_after_hook(usb).await
         }
         3 => {
-            if arm_read_u32(usb, DHCSR).await? & (1 << 17) == 0 {
+            let before = arm_read_u32(usb, DHCSR).await?;
+            if before & (1 << 17) == 0 {
                 return Err("Halt Cortex-M before stepping".into());
             }
+            let masked_before = before & 8 != 0;
             usb.arm_event(ScriptCommand::BeforeGo).await?;
             arm_write_u32(usb, DFSR, 0x1f).await?;
-            arm_write_u32(usb, DHCSR, 0xa05f_0005).await?;
+            // C_MASKINTS keeps a pending interrupt from preempting the step;
+            // it must be latched while C_HALT is still set. The caller's mask
+            // state is restored once the core is halted again.
+            arm_write_u32(usb, DHCSR, 0xa05f_000f).await?;
+            arm_write_u32(usb, DHCSR, 0xa05f_000d).await?;
             let deadline = std::time::Instant::now() + Duration::from_millis(250);
             loop {
                 let value = arm_read_u32(usb, DHCSR).await?;
                 if value & (3 << 16) == (3 << 16) && arm_read_u32(usb, DFSR).await? & 0x1f != 0 {
-                    if let Some(control) = probex_cortex::programmer::completed_step_control(value)
+                    let status = arm_read_u32(usb, DHCSR).await?;
+                    if let Some(mut control) =
+                        probex_cortex::programmer::completed_step_control(status)
                     {
+                        control = (control & !8) | if masked_before { 8 } else { 0 };
                         arm_write_u32(usb, DHCSR, control).await?;
                         if arm_read_u32(usb, DHCSR).await? & 0x0203_000f
                             != 0x0003_0000 | (control & 15)

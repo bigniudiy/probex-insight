@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ramPolicy } from '../src/engine/targetMemory';
 import { resolveProbeLink } from '../src/engine/attachPreference';
-import { refreshCortexTransport, BUILTIN_CORTEX, buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { refreshCortexTransport, BUILTIN_CORTEX, buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget, targetRequiresDebugScript } from '../src/engine/cortexPackRegistry';
 import { armStackLength, armUnwindContext } from '../src/engine/armFaultFrame';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
@@ -336,3 +336,29 @@ test('automatic Flash routing persists independently and accepts sparse writes b
     assert.equal(inspectSegments([segment(low.start), segment(high.start + 16)], sparse.id).kind, 'flash');
   }
 });
+
+test('scripted or explicit-security targets require a non-passive attach', () => {
+  const base = {
+    vendor: 'Example', family: 'Demo', core: 'Cortex-M4', processor: 'CM4', jtagDebug: false, ap: 0,
+    coreProfile: {
+      name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
+    },
+    banks: [{ name: 'Main', start: 0x0800_0000, size: 262144, default: true }],
+    hasDfpFlash: false,
+  } as const;
+  const scripted = registerImportedCortexTarget('1'.repeat(64), {
+    ...base, name: 'SCRIPTED', hasScript: true, banks: [...base.banks],
+  });
+  assert.equal(targetRequiresDebugScript(scripted.id), true);
+  const plain = registerImportedCortexTarget('2'.repeat(64), {
+    ...base, name: 'PLAIN', hasScript: false, banks: [...base.banks],
+  });
+  assert.equal(targetRequiresDebugScript(plain.id), false);
+  const secure = registerImportedCortexTarget('3'.repeat(64), {
+    ...base, name: 'SECURE', hasScript: false, banks: [...base.banks],
+  }, 'secure');
+  assert.equal(targetRequiresDebugScript(secure.id), true);
+  assert.equal(targetRequiresDebugScript('missing'), false);
+});
+

@@ -674,6 +674,52 @@ fn simulate_breakpoint(
     Ok(true)
 }
 
+const DHCSR: u32 = 0xe000_edf0;
+const DFSR: u32 = 0xe000_ed30;
+const DHCSR_C_MASKINTS: u32 = 1 << 3;
+
+/// Single-step one instruction with configurable interrupts masked for the
+/// duration of the step. Without C_MASKINTS a pending SysTick/IRQ is taken
+/// before the instruction retires, so the debugger stops at the exception
+/// vector instead of the next instruction. The caller's mask state is
+/// restored once the core is halted again so Resume still services IRQs.
+fn step_core(arm: &mut probex_cortex::programmer::Arm<'_>) -> Result<u32, String> {
+    use probex_cortex::programmer::completed_step_control;
+    if !arm.halted()? {
+        return Err("Cortex core must be halted before single-step".into());
+    }
+    let masked_before = arm.word(DHCSR)? & DHCSR_C_MASKINTS != 0;
+    arm.write_word(DFSR, 0x1f)?;
+    // C_MASKINTS can only be written while the core is held halted, so latch
+    // it with C_HALT|C_STEP first (as SEGGER's J-Link library does), then
+    // clear C_HALT to begin the masked step.
+    arm.write_word(DHCSR, 0xa05f_000f)?;
+    arm.write_word(DHCSR, 0xa05f_000d)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    loop {
+        let dhcsr = arm.word(DHCSR)?;
+        if dhcsr & (1 << 17) != 0 && dhcsr & (1 << 16) != 0 && arm.word(DFSR)? & 0x1f != 0 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("Timed out waiting for Cortex-M single-step completion".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Re-read after the first status read cleared sticky flags so the
+    // completed-step pattern is stable.
+    let status = arm.word(DHCSR)?;
+    let cause = arm.word(DFSR)?;
+    if let Some(mut control) = completed_step_control(status) {
+        control = (control & !DHCSR_C_MASKINTS) | if masked_before { DHCSR_C_MASKINTS } else { 0 };
+        arm.write_word(DHCSR, control)?;
+        if arm.word(DHCSR)? & 0x0203_000f != 0x0003_0000 | (control & 15) {
+            return Err("Cortex-M step halt readback failed".into());
+        }
+    }
+    Ok(cause)
+}
+
 pub(crate) fn forget_thumb_steps(session: u32) {
     if let Some(pending) = INCOMPLETE_STEPS.get() {
         pending
@@ -725,7 +771,7 @@ fn step_over_breakpoint(
         let pending = INCOMPLETE_STEPS.get_or_init(Default::default);
         pending.lock().unwrap().insert((session, ap));
         restore_arm_breakpoint(arm, point)?;
-        let step = arm.step_with_dfsr();
+        let step = step_core(arm);
         if step.is_err() {
             arm.halt()?;
         }
@@ -878,7 +924,7 @@ pub async fn cortex_debug_arm(
                     "step" => {
                         let dfsr = match step_over_breakpoint(&mut arm, session_id, ap,true)? {
                             Some(cause) => cause,
-                            None => arm.step_with_dfsr()?,
+                            None => step_core(&mut arm)?,
                         };
                         let pc = arm_pc(&mut arm)?;
                         (serde_json::json!({ "pc": pc, "dfsr": dfsr }), Some(Target::Halted))

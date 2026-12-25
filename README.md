@@ -60,6 +60,7 @@ Desktop 和 WebUI 都能调试 HPMicro RV32 和 Arm Cortex-M。需要实时 GDB 
 | 源码 | 在已授权目录中按需查找 | 手动授权源码文件 |
 | GDB / MCP | 本机实时服务 | [可选桥接](docs/web-parity.md)只提供已暂停的 RV32 快照，不能控制执行或写入目标 |
 
+- **J-Link（Desktop）**。无需另行安装 SEGGER 软件：探针控制、调试与内存访问始终通过原生 USB/TCP 协议直连 J-Link（ARM Cortex-M SWD），不经过 SEGGER 中间层；应用随包携带 `libjlinkarm`，可在烧录/整片擦除时临时交接给 SEGGER 器件库与原版 Flash 下载算法，随后恢复直连会话。动态库不可用、器件不在 SEGGER 器件库或禁用交接时，烧录使用直连协议与项目内置 Flash 流程。限制见 [J-Link 调试后端](docs/jlink.md)。
 - **GDB 下载**。Desktop 的 [`vFlash`](docs/gdb-vflash.md) 默认关闭，仅适用于支持的 HPM XPI 配置，与 GDB XPI 软件断点策略互斥。HPM5100EVK 已通过实板验证，其他支持的配置仍为实验性。
 - **服务与采集**。同一工作台的面板共享探针会话，部分操作互斥。开始 SystemView 采集前先停止 GDB 服务。在 [MCP](docs/desktop-mcp.md) 中停止服务或取消运行都不能急停硬件，也无法撤销已下发的操作。
 
@@ -164,6 +165,7 @@ npm run build:web
 | [docs/hardware-verification.md](docs/hardware-verification.md) | 无硬件 CI 范围、实板预检脚本、手动回归清单与记录模板 |
 | [docs/architecture.md](docs/architecture.md) | 前端 Dockview 与 Rust 引擎分层架构总览 |
 | [docs/debug-command-order.md](docs/debug-command-order.md) | 桌面调试状态机、流水线与控制权工程规范 |
+| [docs/jlink.md](docs/jlink.md) | Desktop 的 SEGGER J-Link Cortex-M 调试后端、支持范围与限制 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 开源贡献、代码规范与 PR 指南 |
 
 ---

@@ -46,8 +46,12 @@
     "shortDescription": "ProbeX Insight Embedded ELF Debugger & ProbeX USB V2.0 Workbench",
     "longDescription": "Cross-platform embedded ELF debugger workbench with native ProbeX USB V2.0 engine, DWARF CFI stack unwinder, and built-in GDB RSP server.",
     "resources": [
-      "resources/99-probex-usb.rules"
+      "resources/99-probex-usb.rules",
+      "resources/jlink"
     ],
+    "macOS": {
+      "entitlements": "entitlements.plist"
+    },
     "linux": {
       "deb": {
         "depends": ["libwebkit2gtk-4.1-0", "libudev1"]

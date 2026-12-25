@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { createStore } from 'zustand/vanilla';
 import { useI18nStore, workspaceNotice } from '../i18n';
-import { importedCortexTarget } from '../engine/cortexPackRegistry';
+import { targetRequiresDebugScript } from '../engine/cortexPackRegistry';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
@@ -18,6 +18,7 @@ import { WaveformSample } from '../types/debugger';
 import { inspectSegments, selectProbe } from '../engine/hardwareSession';
 import { createGdbLog } from '../engine/probeBridge';
 import { findChipById } from '../engine/chipDatabase';
+import { jlinkEraseChip, jlinkNativeStatus, jlinkProgramNative, jlinkTargetHints } from '../engine/jlinkTarget';
 import { InitScriptLineResult, runTargetInitScript } from '../engine/initScriptRunner';
 import {
   massEraseTargetChip,
@@ -175,7 +176,11 @@ export function ensureProbeTransports(serial: string): void {
     const transport =
       device.source === 'webusb'
         ? new ProbeXWebUsbTransport(serial, false)
-        : new ProbeXTauriUsbTransport(serial);
+        : new ProbeXTauriUsbTransport(
+            serial,
+            device.source === 'jlink-usb' ? 'jlink-usb' : 'tauri-usb',
+            device.source === 'jlink-usb' ? jlinkTargetHints(state.selectedChipId) : undefined,
+          );
     const client = new ProbeXSessionClient(transport, {
       targetChipId: () => useSessionStore.getState().selectedChipId,
       onWireLog: () => {},
@@ -218,7 +223,7 @@ export function scanProbes(): void {
       }
       setDiscoveredProbes(list);
       setSelectedProbeSerial((old) => selectProbe(list, old));
-      appendRttInfo(`ProbeX USB 扫描完成：发现 ${list.length} 台设备`);
+      appendRttInfo(`调试器扫描完成：发现 ${list.length} 台设备`);
     })
     .catch((err) => {
       setProbe((prev) => ({
@@ -321,11 +326,11 @@ async function attachEntry(client: ProbeXSessionClient, download: boolean,
   try {
     if (targetProfile(chip).cortexEngine?.builtin) await syncBuiltinTransport(chip);
     if (!current()) return;
-    const selected = importedCortexTarget(chip);
     if (session.targetLost && (client.nativeSession || client.hasRvTriggers() || hasFlashRun(client)))
       throw Error('Previous debug resources require an explicit USB disconnect');
-    if (!download && selected && (selected.device.hasScript || selected.device.debugCores?.some(c => c.hasScript) ||
-        selected.securityState === 'secure' || selected.securityState === 'non-secure'))
+    // A lost target is already in an unknown state; re-attaching runs the DFP
+    // SetupTarget script through the client, which is the safest way back.
+    if (!download && !session.targetLost && targetRequiresDebugScript(chip))
       throw Error('Target requires a debug script. Attach without halt or reset cannot be guaranteed.');
     const pref = preferredLink(state.selectedProbeSerial, chip, state.savedAttach);
 
@@ -403,12 +408,20 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
       if (attempt !== connectionAttempt) return;
     }
 
+    const jlinkProbe = link === 'tauri-usb' && sessState.discoveredProbes.some(
+      (device) => device.serialNumber === preferredSn && device.source === 'jlink-usb',
+    );
+    const probeSource = jlinkProbe ? 'jlink-usb' : link;
     const transport =
       link === 'webusb'
         ? new ProbeXWebUsbTransport(preferredSn)
         : link === 'ws-usb-daemon'
         ? new ProbeXWsBridgeTransport(sessState.probe.probexWsUrl)
-        : new ProbeXTauriUsbTransport(preferredSn);
+        : new ProbeXTauriUsbTransport(
+            preferredSn,
+            jlinkProbe ? 'jlink-usb' : 'tauri-usb',
+            jlinkProbe ? jlinkTargetHints(chipId) : undefined,
+          );
 
     // Keep individual USB frames off React's render path. Publish all counts
     // together and discard pending deltas when a session is replaced.
@@ -496,7 +509,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
           // open a stale or ambiguous serial, or take over a newer selection.
           void listProbeXUsbDevices().then(devices => {
             if (!stillWaiting()) return;
-            if (devices.filter(d => d.source === link && d.serialNumber === serial).length !== 1) {
+            if (devices.filter(d => d.source === probeSource && d.serialNumber === serial).length !== 1) {
               telemetryBus.reconnectTimer = window.setTimeout(reconnect, 2500);
               return;
             }
@@ -939,7 +952,17 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   if (engine) {
     const core = client.getActiveCoreIndex();
     const usbSession = client.getDesktopSessionId();
-    if (downloadPlan.kind === 'flash' && !engine.flashAvailable) {
+    const web = engine.builtin && client.getSession()?.link === 'webusb';
+    let jlinkNative = false;
+    if (!web && downloadPlan.kind === 'flash' && usbSession !== undefined &&
+        client.getSession()?.firmware?.profileId === 7) {
+      try {
+        jlinkNative = (await jlinkNativeStatus(usbSession)).nativeFlash;
+      } catch {
+        jlinkNative = false;
+      }
+    }
+    if (downloadPlan.kind === 'flash' && !engine.flashAvailable && !jlinkNative) {
       ui.setConfirmDownload(null);
       ui.setErrorBanner('No Flash algorithm for this debug core');
       return;
@@ -953,7 +976,6 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       return;
     }
     const active = client.getSession()?.activeTransport;
-    const web = engine.builtin && client.getSession()?.link === 'webusb';
     if ((!web && usbSession === undefined) || active?.arch !== 'ARM_CORTEX_M' ||
         client.targetId !== sess.selectedChipId || client.getSession()?.streaming) {
       ui.setErrorBanner(engine.builtin ? '请连接匹配的 Cortex-M USB 目标并停止采样' : '请连接匹配的桌面端 Cortex-M 目标并停止采样');
@@ -1051,6 +1073,48 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
         throw Error('DFP download session changed');
       }
     };
+    if (jlinkNative) {
+      return withProgrammingLease(client, async () => {
+        checkTarget(true);
+        useSessionStore.getState().setFlashProgress({
+          stage: 'program', percent: 0, bytesDone: 0, bytesTotal: total,
+          speedKBps: 0, crc32: 0,
+          message: 'J-Link 原版器件库与 Flash 下载算法正在烧录…',
+        });
+        const result = await jlinkProgramNative({
+          sessionId: usbSession ?? 0,
+          segments: segments.map((segment) => ({
+            address: segment.address,
+            data: Array.from(segment.data),
+          })),
+          verify,
+        });
+        useSessionStore.getState().setFlashProgress({
+          stage: result.verified ? 'verify' : 'program', percent: 100, bytesDone: total, bytesTotal: total,
+          speedKBps: 0, crc32: 0,
+          message: result.verified ? 'J-Link Flash 已写入并回读校验' : 'J-Link Flash 写入完成',
+        });
+        appendRttInfo(
+          `J-Link 原版 Flash 算法: ${external?.name ?? fw.elf.fileName} (${total} B) programmed by SEGGER ${result.device ?? 'device'}${result.verified ? ' (verified)' : ''}`
+        );
+        return { totalBytes: total, verified: result.verified, crc32: crc32Segments(segments) };
+      }, true, async (result) => {
+        checkTarget(true);
+        if (result.verified) recordVerification();
+        const stop = await client.resetHalt();
+        checkTarget(true);
+        useDebugStore.getState().setStatus('halted');
+        await restoreHardwareDebugResources(client);
+        checkTarget(true);
+        let pc = stop.pc;
+        if (main !== undefined && !atMain(pc, main, fw.elf.header.architecture)) {
+          pc = (await client.runToTemporaryBreakpoint(main, 97)).pc;
+          checkTarget(true);
+          if (!atMain(pc, main, fw.elf.header.architecture)) throw Error('未停在 main，请检查目标 PC');
+        }
+        await syncHardwareSnapshotOnHalt(client, pc);
+      });
+    }
     return withProgrammingLease(client, async () => {
       checkTarget(false);
       const link = active.kind === ProbeXDebugTransportKind.ArmJtag ? 'jtag' : 'swd';
@@ -1289,6 +1353,27 @@ export function massEraseChip(): void {
   }
   const { selectedChipId } = useSessionStore.getState();
   void withProgrammingLease(client, async () => {
+    const sessionId = client.getDesktopSessionId();
+    if (sessionId !== undefined && client.getSession()?.firmware?.profileId === 7) {
+      const status = await jlinkNativeStatus(sessionId).catch(() => null);
+      if (status?.nativeFlash) {
+        const started = performance.now();
+        useSessionStore.getState().setFlashProgress({
+          stage: 'erase', percent: 20, bytesDone: 0, bytesTotal: 1,
+          speedKBps: 0, crc32: 0,
+          message: `J-Link 原版整片擦除 (${status.device ?? 'device'})…`,
+        });
+        await jlinkEraseChip(sessionId);
+        const durationMs = performance.now() - started;
+        useSessionStore.getState().setFlashProgress({
+          stage: 'done', percent: 100, bytesDone: 1, bytesTotal: 1,
+          speedKBps: 0, crc32: 0,
+          message: `J-Link 整片擦除完成 (${status.device ?? 'device'}, ${durationMs.toFixed(0)} ms)`,
+        });
+        appendRttInfo(`J-Link Mass Erase (${status.device ?? 'device'}): completed in ${durationMs.toFixed(0)} ms`);
+        return;
+      }
+    }
     const res = await massEraseTargetChip(client, selectedChipId, (p) =>
       useSessionStore.getState().setFlashProgress(p)
     );

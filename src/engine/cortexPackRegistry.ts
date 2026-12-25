@@ -198,6 +198,22 @@ export function importedCortexTargets() {
   return [...targets.values()];
 }
 
+/**
+ * Targets with a DFP `SetupTarget` debug script (or an explicit TrustZone
+ * secure/non-secure view) cannot use a passive attach: the script must run and
+ * may halt or reset the core. Such targets need an explicit halt/download
+ * entry or an explicit re-attach after the target was already lost.
+ */
+export function targetRequiresDebugScript(id: string | undefined): boolean {
+  const target = importedCortexTarget(id);
+  return !!target && (
+    target.device.hasScript ||
+    !!target.device.debugCores?.some(core => core.hasScript) ||
+    target.securityState === 'secure' ||
+    target.securityState === 'non-secure'
+  );
+}
+
 /** Drop remembered targets whose DFP pack was deleted or replaced. */
 export function pruneImportedCortexTargets(validPackIds: Iterable<string>) {
   load();

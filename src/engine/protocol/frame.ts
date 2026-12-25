@@ -97,6 +97,7 @@ export const PROBEX_BOARD_PROFILES: Record<number, string> = {
   4: 'ProbeX OB',
   5: 'ProbeX PLUS',
   6: 'ProbeX Lite',
+  7: 'SEGGER J-Link',
 };
 
 export enum ProbeXControlOp {

@@ -2,6 +2,7 @@
 import { supportedTarget } from './engine/platform';
 import { deviceCapabilities } from './engine/deviceCapabilities';
 import { targetProfile } from './engine/targetProfile';
+import { targetRequiresDebugScript } from './engine/cortexPackRegistry';
 import { asyncCallback } from './engine/asyncCallback';
 import { McpActivity } from './components/Mcp';
 import {
@@ -264,7 +265,10 @@ export default function App() {
               disabled={entryDisabled || (hardwareAttachedNow && (controlPending || gdbRunning))}
               onClick={asyncCallback(async () => {
                 if (hardwareAttachedNow) releaseTransport();
-                else await connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb', wch ? 'halt' : 'attach');
+                else await connectProbeX(
+                  sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb',
+                  wch || targetRequiresDebugScript(sess.selectedChipId) ? 'halt' : 'attach',
+                );
               })}
             >
               {hardwareAttachedNow ? <Unplug className="w-3.5 h-3.5" /> : <Plug className="w-3.5 h-3.5" />}

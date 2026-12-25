@@ -34,6 +34,7 @@ import {
   runInitScript,
   runProbeQuickAction,
   runToAddress,
+  scanProbes,
   selectCore,
   selectSourceFile,
   sendRawProbeXFrame,
@@ -493,6 +494,7 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
         onRunInitScript={runInitScript}
         gpioPins={gpioPins}
         onToggleGpioPin={toggleGpioPin}
+        onScanProbes={scanProbes}
       />
     </Suspense>
   );

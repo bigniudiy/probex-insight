@@ -14,6 +14,7 @@ mod debug_engine;
 mod debug_eval;
 mod debug_image;
 mod gdb_server;
+mod jlink;
 pub(crate) use probex_step::hpm_step;
 mod mcp;
 mod probex_usb;
@@ -31,7 +32,9 @@ use gdb_server::{
     probex_gdb_server_stop, probex_gdb_update_threads, GdbServerState,
 };
 use probex_usb::{
-    probex_v2_close, probex_v2_list_devices, probex_v2_open, probex_v2_send, ProbeXUsbState,
+    probex_jlink_erase_chip, probex_jlink_list_devices, probex_jlink_open, probex_jlink_program,
+    probex_jlink_status, probex_v2_close, probex_v2_list_devices, probex_v2_open, probex_v2_send,
+    ProbeXUsbState,
 };
 use serial::{
     probex_serial_close, probex_serial_list, probex_serial_open, probex_serial_write, SerialState,
@@ -458,6 +461,11 @@ pub fn run() {
             probex_v2_open,
             probex_v2_send,
             probex_v2_close,
+            probex_jlink_list_devices,
+            probex_jlink_open,
+            probex_jlink_status,
+            probex_jlink_program,
+            probex_jlink_erase_chip,
             probex_gdb_flash_journal,
             probex_gdb_server_start,
             probex_gdb_server_stop,

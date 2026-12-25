@@ -13,6 +13,7 @@ import type {
   ObStepCapture,
   EngineState,
 } from '../probeTypes';
+import type { JLinkTargetHints } from '../jlinkTarget';
 
 export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
   public readonly linkKind: ProbeXConnectionLink = 'tauri-usb';
@@ -21,9 +22,17 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
   private internals: TauriInternalsLike | null = null;
   private callbackId?: number;
   private preferredSerialNumber?: string;
+  private readonly probeSource: 'tauri-usb' | 'jlink-usb';
+  private readonly jlinkHints: JLinkTargetHints;
 
-  constructor(preferredSerialNumber?: string) {
+  constructor(
+    preferredSerialNumber?: string,
+    probeSource: 'tauri-usb' | 'jlink-usb' = 'tauri-usb',
+    jlinkHints: JLinkTargetHints = {},
+  ) {
     this.preferredSerialNumber = preferredSerialNumber;
+    this.probeSource = probeSource;
+    this.jlinkHints = jlinkHints;
   }
 
   public async open(
@@ -81,15 +90,24 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
       });
     }
     try {
-      const opened = await tauri.invoke<[string, number] | string>('probex_v2_open', {
-        vid: PROBEX_USB_VID,
-        pid: PROBEX_USB_PID,
+      const common = {
         serialNumber: this.preferredSerialNumber ?? null,
         onFrame: `__CHANNEL__:${id}`,
         onStep: `__CHANNEL__:${this.stepId}`,
         packedSteps: true,
         onExternal: this.externalId === undefined ? null : `__CHANNEL__:${this.externalId}`,
-      });
+      };
+      const opened = this.probeSource === 'jlink-usb'
+        ? await tauri.invoke<[string, number] | string>('probex_jlink_open', {
+            ...common,
+            deviceName: this.jlinkHints.deviceName ?? null,
+            coreName: this.jlinkHints.coreName ?? null,
+          })
+        : await tauri.invoke<[string, number] | string>('probex_v2_open', {
+            ...common,
+            vid: PROBEX_USB_VID,
+            pid: PROBEX_USB_PID,
+          });
       if (this.callbackId !== id) throw new Error('ProbeX USB 通道已关闭');
       // The development WebUSB bridge only supplies a display name.
       const [product, sessionId] = typeof opened === 'string' ? [opened, undefined] : opened;
@@ -99,7 +117,9 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
       if (sessionId !== undefined) this.delivery = new StepDelivery(sessionId, () =>
         tauri.invoke<ObStepCapture | null>('probex_native_snapshot', { sessionId }));
       this.revision = 0;
-      this.label = product ? `${product} (Tauri nusb)` : 'ProbeX USB V2.0 (Tauri nusb)';
+      this.label = product
+        ? `${product}${this.probeSource === 'jlink-usb' ? ' (J-Link)' : ' (Tauri nusb)'}`
+        : (this.probeSource === 'jlink-usb' ? 'SEGGER J-Link' : 'ProbeX USB V2.0 (Tauri nusb)');
       this.openFlag = true;
     } catch (error) {
       this.unregister();

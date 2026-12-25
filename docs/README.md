@@ -15,6 +15,9 @@
 | [GDB Flash 下载与 HPM XPI 断点](gdb-vflash.md) | 内置 GDB RSP `vFlash` 烧录（含双 XPI 与 HPM5E00 混合窗口）以及 HPM XPI 软件断点策略与恢复规则 |
 | [WebUI 与 Desktop 对照验证](web-parity.md) | WebUI WASM 构建（`probex-debug.wasm` / `probex-cortex.wasm`）、本机只读快照桥与双端真机/窗口回归说明 |
 | [实板验证指南与记录](hardware-verification.md) | 无硬件 CI 检查范围、只读预检查脚本、手动实板回归清单与结果记录模板 |
+| [SEGGER J-Link 调试后端](jlink.md) | Desktop 版通过原生 USB/TCP 协议直连控制 ARM Cortex-M J-Link，并在烧录时按需交接 SEGGER 原版 Flash 下载算法的实现、限制与排障 |
+| [J-Link Flash 下载算法对照核查](jlink-flash-audit.md) | 直连协议与 SEGGER 原版 Flash 下载算法的差异、器件覆盖对比，以及临时交接方案说明 |
+| [J-Link V9.62 设备通讯协议](jlink-9.62-device-protocol.md) | 从 JLinkExe / libjlinkarm.9.62.0.dylib 逆向提取的 USB/TCP/Tunnel 传输层、顶层命令码与子命令格式技术文档 |
 
 ### 面向贡献者与架构师（原理与扩展）
 

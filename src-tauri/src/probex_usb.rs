@@ -6,11 +6,12 @@
 
 use crate::debug_engine::{Control, DebugEngine};
 use crate::gdb_server::threads::Threads;
+use crate::jlink::{FrameResponse, JLinkDeviceDesc, JLinkSession};
 use crate::usb_bulk::{device_key, UsbBulk};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{Manager, State};
 use tokio::sync::{broadcast, Mutex};
@@ -90,6 +91,17 @@ fn trigger_order_survives_client_and_hart_handoffs() {
     assert_eq!(send(3, 0x40000001, 0).unwrap(), 5);
 }
 
+enum ActiveLink {
+    ProbeX(UsbBulk),
+    JLink(JLinkSession),
+}
+
+impl ActiveLink {
+    fn is_jlink(&self) -> bool {
+        matches!(self, Self::JLink(_))
+    }
+}
+
 struct ActiveUsbHandle {
     script: Option<std::sync::mpsc::Sender<crate::cortex_engine::ScriptJob>>,
     script_epoch: u64,
@@ -106,7 +118,7 @@ struct ActiveUsbHandle {
     desktop_points: std::collections::HashMap<(u32, u8), ([u8; 14], Vec<u8>)>,
     external: Option<tokio::sync::watch::Sender<(u64, crate::debug_engine::Target, bool)>>,
     trace: Option<TraceReader>,
-    bulk: UsbBulk,
+    link: ActiveLink,
     reader: tauri::async_runtime::JoinHandle<()>,
     rx_broadcast: broadcast::Sender<Vec<u8>>,
 }
@@ -888,15 +900,13 @@ impl ProbeXUsbState {
 
     async fn transfer(
         &self,
-        handle: &ActiveUsbHandle,
+        handle: &mut ActiveUsbHandle,
         tunnel_id: u8,
         opcode: u8,
         aux: u8,
         payload: &[u8],
         timeout_ms: u64,
     ) -> Result<Vec<u8>, String> {
-        let bulk = &handle.bulk;
-        let mut rx = handle.rx_broadcast.subscribe();
         // WebView allocates 1..=0x7fff. 0xffff belongs to the RTT reader.
         let tag = self
             .tag_counter
@@ -904,6 +914,18 @@ impl ProbeXUsbState {
                 Some(if n == 0xfffe { 0x8000 } else { n + 1 })
             })
             .unwrap();
+        if handle.link.is_jlink() {
+            let ActiveLink::JLink(link) = &mut handle.link else {
+                unreachable!();
+            };
+            let reply = link.exchange(tunnel_id, opcode, aux, payload)?;
+            return Ok(encode_jlink_reply(tunnel_id, tag, opcode, reply));
+        }
+
+        let ActiveLink::ProbeX(bulk) = &handle.link else {
+            unreachable!();
+        };
+        let mut rx = handle.rx_broadcast.subscribe();
         let payload_len = payload.len() as u16;
         let mut frame = Vec::with_capacity(8 + payload.len());
         frame.push(tunnel_id);
@@ -948,6 +970,20 @@ impl ProbeXUsbState {
             }
         }
     }
+}
+
+fn encode_jlink_reply(tunnel_id: u8, tag: u16, opcode: u8, reply: FrameResponse) -> Vec<u8> {
+    let ok = reply.status == 0;
+    let payload = if ok { reply.payload } else { Vec::new() };
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.push(tunnel_id);
+    frame.push(if ok { 0x01 } else { 0x05 });
+    frame.extend_from_slice(&tag.to_le_bytes());
+    frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    frame.push(opcode);
+    frame.push(reply.status);
+    frame.extend_from_slice(&payload);
+    frame
 }
 
 #[path = "debug_executor.rs"]
@@ -1072,52 +1108,31 @@ pub async fn probex_v2_list_devices(vid: u16, pid: u16) -> Result<Vec<ProbeXDevi
 }
 
 #[tauri::command]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Tauri binds named IPC fields and injected state separately"
-)]
-pub async fn probex_v2_open(
-    vid: u16,
-    pid: u16,
-    serial_number: Option<String>,
-    on_frame: Channel<Vec<u8>>,
-    on_external: Option<tauri::ipc::JavaScriptChannelId>,
-    packed_steps: Option<bool>,
-    webview: tauri::Webview,
-    state: State<'_, ProbeXUsbState>,
-) -> Result<(String, u32), String> {
-    let _operation = state.cortex_operation.lock().await;
-    let mut guard = state.active.lock().await;
+pub async fn probex_jlink_list_devices() -> Result<Vec<JLinkDeviceDesc>, String> {
+    crate::jlink::list_devices()
+}
+
+async fn release_previous_for_replace(
+    state: &ProbeXUsbState,
+    guard: &mut Option<ActiveUsbHandle>,
+) -> Result<(), String> {
     if let Some(prev) = guard.as_mut() {
         ensure_breakpoint_recovery_safe(prev)?;
         let previous = state.order()?.session;
         // Never retire the original handle if breakpoint recovery is unresolved.
-        restore_arm_points(&state, prev, previous).await.map_err(|error| {
+        restore_arm_points(state, prev, previous).await.map_err(|error| {
             format!("Cortex-M breakpoint cleanup on the original probe failed: {error}. If that target is disconnected, reset/reload it before restarting ProbeX.")
         })?;
-        secondary_core::restore(&state, prev).await?;
+        secondary_core::restore(state, prev).await?;
     }
-    let session_id = state.order()?.open()?;
-    state.progress.notify_waiters();
-    if let Some(prev) = guard.take() {
-        prev.reader.abort();
-        let _ = prev.reader.await;
-    }
-    state
-        .worker
-        .lock()
-        .map_err(|_| "Debug worker unavailable")?
-        .take();
-    let bulk = UsbBulk::open(vid, pid, serial_number)?;
-    let worker = worker::open(packed_steps.unwrap_or(false))?;
-    *state
-        .worker
-        .lock()
-        .map_err(|_| "Debug worker unavailable")? = Some((session_id, worker));
-    let product_label = bulk.label.clone();
-    let reader_bulk = bulk.clone();
-    let (rx_broadcast, _) = broadcast::channel::<Vec<u8>>(128);
-    let reader_tx = rx_broadcast.clone();
+    Ok(())
+}
+
+fn spawn_usb_reader(
+    bulk: UsbBulk,
+    rx_broadcast: broadcast::Sender<Vec<u8>>,
+    on_frame: Channel<Vec<u8>>,
+) -> tauri::async_runtime::JoinHandle<()> {
     // IPC delivery has its own bounded queue. If the consumer disappears or
     // overflows, close its channel explicitly rather than stalling Bulk IN,
     // silently losing individual replies, or cancelling native cleanup.
@@ -1129,15 +1144,15 @@ pub async fn probex_v2_open(
             }
         }
     });
-    let reader = tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let mut webview = Some(frames);
-        let mut rx_queue = reader_bulk.open_in_queue(8);
+        let mut rx_queue = bulk.open_in_queue(8);
         while let Ok(data) = rx_queue.next().await {
             if data.is_empty() {
                 continue;
             }
-            if reader_tx.receiver_count() != 0 {
-                let _ = reader_tx.send(data.clone());
+            if rx_broadcast.receiver_count() != 0 {
+                let _ = rx_broadcast.send(data.clone());
             }
             // Replies consumed by Rust must not also enqueue WebView IPC events.
             if data.len() >= 8 && data[1] & 3 == 1 && data[3] & 0x80 != 0 {
@@ -1150,7 +1165,48 @@ pub async fn probex_v2_open(
                 webview = None;
             }
         }
-    });
+    })
+}
+
+async fn install_active_session(
+    state: &ProbeXUsbState,
+    guard: &mut Option<ActiveUsbHandle>,
+    link: ActiveLink,
+    on_frame: Channel<Vec<u8>>,
+    on_external: Option<tauri::ipc::JavaScriptChannelId>,
+    packed_steps: Option<bool>,
+    webview: tauri::Webview,
+) -> Result<u32, String> {
+    let session_id = state.order()?.open()?;
+    state.progress.notify_waiters();
+    if let Some(prev) = guard.take() {
+        prev.reader.abort();
+        let _ = prev.reader.await;
+    }
+    state
+        .worker
+        .lock()
+        .map_err(|_| "Debug worker unavailable")?
+        .take();
+    let worker = worker::open(packed_steps.unwrap_or(false))?;
+    *state
+        .worker
+        .lock()
+        .map_err(|_| "Debug worker unavailable")? = Some((session_id, worker));
+
+    let (rx_broadcast, _) = broadcast::channel::<Vec<u8>>(128);
+    let reader = match &link {
+        ActiveLink::ProbeX(bulk) => spawn_usb_reader(bulk.clone(), rx_broadcast.clone(), on_frame),
+        ActiveLink::JLink(_) => {
+            // J-Link requests are answered synchronously by probex_v2_send.
+            // Keep the IPC channel alive for the lifetime of the session so a
+            // dropped sender cannot look like a spontaneous USB disconnect.
+            tauri::async_runtime::spawn(async move {
+                let _keep_on_frame = on_frame;
+                std::future::pending::<()>().await;
+            })
+        }
+    };
     let external = on_external.map(|id| {
         let channel = id.channel_on(webview);
         let (tx, mut rx) =
@@ -1181,11 +1237,171 @@ pub async fn probex_v2_open(
         gdb_arm_recovery: None,
         desktop_points: Default::default(),
         trace: None,
-        bulk,
+        link,
         reader,
         rx_broadcast,
     });
+    Ok(session_id)
+}
+
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri binds named IPC fields and injected state separately"
+)]
+pub async fn probex_v2_open(
+    vid: u16,
+    pid: u16,
+    serial_number: Option<String>,
+    on_frame: Channel<Vec<u8>>,
+    on_external: Option<tauri::ipc::JavaScriptChannelId>,
+    packed_steps: Option<bool>,
+    webview: tauri::Webview,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<(String, u32), String> {
+    let _operation = state.cortex_operation.lock().await;
+    let mut guard = state.active.lock().await;
+    release_previous_for_replace(&state, &mut guard).await?;
+    let bulk = UsbBulk::open(vid, pid, serial_number)?;
+    let product_label = bulk.label.clone();
+    let session_id = install_active_session(
+        &state,
+        &mut guard,
+        ActiveLink::ProbeX(bulk),
+        on_frame,
+        on_external,
+        packed_steps,
+        webview,
+    )
+    .await?;
     Ok((product_label, session_id))
+}
+
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri binds named IPC fields and injected state separately"
+)]
+pub async fn probex_jlink_open(
+    app: tauri::AppHandle,
+    serial_number: String,
+    device_name: Option<String>,
+    core_name: Option<String>,
+    on_frame: Channel<Vec<u8>>,
+    on_external: Option<tauri::ipc::JavaScriptChannelId>,
+    packed_steps: Option<bool>,
+    webview: tauri::Webview,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<(String, u32), String> {
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        crate::jlink::set_resource_dir(resource_dir);
+    }
+    let _operation = state.cortex_operation.lock().await;
+    let mut guard = state.active.lock().await;
+    release_previous_for_replace(&state, &mut guard).await?;
+    let session = JLinkSession::open(&serial_number, device_name.as_deref(), core_name.as_deref())?;
+    let product_label = session.label();
+    let session_id = install_active_session(
+        &state,
+        &mut guard,
+        ActiveLink::JLink(session),
+        on_frame,
+        on_external,
+        packed_steps,
+        webview,
+    )
+    .await?;
+    Ok((product_label, session_id))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JLinkSegmentInput {
+    pub address: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JLinkProgramRequest {
+    pub session_id: u32,
+    pub segments: Vec<JLinkSegmentInput>,
+    #[serde(default)]
+    pub verify: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JLinkProgramResult {
+    pub bytes: u64,
+    pub verified: bool,
+    pub device: Option<String>,
+}
+
+#[tauri::command]
+pub async fn probex_jlink_status(
+    session_id: u32,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<crate::jlink::JLinkSessionStatus, String> {
+    let guard = state.active.lock().await;
+    state.order()?.verify(session_id)?;
+    let handle = guard.as_ref().ok_or("USB closed")?;
+    match &handle.link {
+        ActiveLink::JLink(session) => Ok(session.status(session_id)),
+        _ => Err("Active session is not a J-Link probe".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn probex_jlink_program(
+    request: JLinkProgramRequest,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<JLinkProgramResult, String> {
+    let _operation = state.cortex_operation.lock().await;
+    let mut guard = state.active.lock().await;
+    state.order()?.verify(request.session_id)?;
+    let handle = guard.as_mut().ok_or("USB closed")?;
+    if !handle.engine.programming {
+        return Err("J-Link Flash programming requires a programming lease".into());
+    }
+    let ActiveLink::JLink(session) = &mut handle.link else {
+        return Err("Active session is not a J-Link probe".into());
+    };
+    let device = session.native_flash_device();
+    let segments: Vec<(u32, Vec<u8>)> = request
+        .segments
+        .into_iter()
+        .map(|segment| (segment.address, segment.data))
+        .collect();
+    let bytes = session.program_flash(&segments, request.verify)?;
+    handle.snapshot = None;
+    handle.engine.interrupt();
+    Ok(JLinkProgramResult {
+        bytes,
+        verified: request.verify,
+        device,
+    })
+}
+
+#[tauri::command]
+pub async fn probex_jlink_erase_chip(
+    session_id: u32,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<(), String> {
+    let _operation = state.cortex_operation.lock().await;
+    let mut guard = state.active.lock().await;
+    state.order()?.verify(session_id)?;
+    let handle = guard.as_mut().ok_or("USB closed")?;
+    if !handle.engine.programming {
+        return Err("J-Link Flash erase requires a programming lease".into());
+    }
+    let ActiveLink::JLink(session) = &mut handle.link else {
+        return Err("Active session is not a J-Link probe".into());
+    };
+    session.erase_chip_native()?;
+    handle.snapshot = None;
+    handle.engine.interrupt();
+    Ok(())
 }
 
 // Unknown or mixed operations cannot be treated as reads while a debugger
@@ -1452,7 +1668,27 @@ pub async fn probex_v2_send(
         }
         handle.snapshot = None;
     }
-    handle.bulk.send(frame).await?;
+    if handle.link.is_jlink() {
+        let tag = u16::from_le_bytes([frame[2], frame[3]]);
+        let result = {
+            let ActiveLink::JLink(link) = &mut handle.link else {
+                unreachable!();
+            };
+            link.exchange(frame[0], frame[6], frame[7], &frame[8..])
+        };
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                handle.engine.invalidate();
+                return Err(error);
+            }
+        };
+        return Ok(Some(encode_jlink_reply(frame[0], tag, frame[6], reply)));
+    }
+    let ActiveLink::ProbeX(bulk) = &handle.link else {
+        unreachable!();
+    };
+    bulk.send(frame).await?;
     Ok(None)
 }
 
@@ -1633,6 +1869,9 @@ pub async fn probex_v2_close(
     if let Some(mut handle) = guard.take() {
         let cleanup = session::clear(&state, &mut handle).await;
         let restored = secondary_core::restore(&state, &mut handle).await;
+        if let ActiveLink::JLink(link) = &mut handle.link {
+            link.close();
+        }
         // Cancel the pending IN transfer even when the probe is completely idle.
         handle.reader.abort();
         let _ = handle.reader.await;
@@ -1664,6 +1903,9 @@ pub async fn trace_rtt(
     let mut guard = state.active.lock().await;
     state.order()?.verify(session_id)?;
     let handle = guard.as_mut().ok_or("ProbeX disconnected")?;
+    if handle.link.is_jlink() {
+        return Err("J-Link backend does not support native RTT streaming".into());
+    }
     if op == "start" {
         if handle.engine.temporary
             || handle.engine.programming
@@ -1682,7 +1924,10 @@ pub async fn trace_rtt(
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let buffer = data.clone();
         let stopping = stop.clone();
-        let bulk = handle.bulk.clone();
+        let ActiveLink::ProbeX(bulk) = &handle.link else {
+            return Err("J-Link backend does not support native RTT streaming".into());
+        };
+        let bulk = bulk.clone();
         let mut rx = handle.rx_broadcast.subscribe();
         let worker = tauri::async_runtime::spawn(async move {
             let mut req = vec![1, 0, 255, 255, 27, 0, 0x31, 0];

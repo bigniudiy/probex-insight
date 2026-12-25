@@ -23,21 +23,6 @@ export async function stepSourceOver(
   const check = () => { if (cancelled()) throw Error('Source step cancelled'); };
   const cleanPc = (currentPc & ~1) >>> 0;
   const imageId = elf.nativeImageId ?? elf.wasmImageId;
-  if (imageId) {
-    // Compatibility transports execute the same Rust plan one command at a time.
-    const plan = await sourcePlan(imageId, cleanPc);
-    check();
-    let pc = cleanPc;
-    for (const expected of plan.line) {
-      if (pc !== expected) return { pc };
-      const result = await client.step();
-      check();
-      if (result.pc === undefined) return result;
-      pc = result.pc;
-    }
-    if (plan.call?.[0] !== pc) return { pc };
-    return into ? client.step() : client.runToTemporaryBreakpoint(plan.call[1], 99, native);
-  }
   const instIdx = instructionIndexAt(elf.instructions, cleanPc);
   const curInst = instIdx >= 0 ? elf.instructions[instIdx] : undefined;
 
@@ -51,33 +36,98 @@ export async function stepSourceOver(
     return !inst.operands.includes(',') || ['ra','x1','t0','x5'].includes(rd);
   };
 
-  if (curInst && isCall(curInst)) {
-    if (into) return client.step();
-    const returnPc = (curInst.address + curInst.size) >>> 0;
-    return client.runToTemporaryBreakpoint(returnPc, 99, native);
-  }
-
   const startFile = curInst?.sourceFile;
   const startLine = curInst?.sourceLine;
-  let lastPc = currentPc;
+  // Still on the starting source line. Used after overstepping a call or
+  // taking a branch inside a condition/compound expression: execution resumes
+  // later on the same line, so one Step Over must keep going.
+  const isOnStartLine = (pc: number) => {
+    if (!startFile || !startLine) return false;
+    const at = pc & ~1;
+    const inst = instructionAt(elf.instructions, at);
+    // A source line may contain several DWARF statements (e.g. the call and
+    // the branch of `if (foo())`). Staying on the line is what matters; stop
+    // only when execution reaches a different line/file.
+    return !!inst && inst.sourceFile === startFile && inst.sourceLine === startLine;
+  };
 
+  if (imageId) {
+    // Compatibility transports execute the same Rust plan one command at a time.
+    const hasLine = !!startFile && !!startLine;
+    let pc = cleanPc;
+    for (let round = 0; round < 24; round++) {
+      const plan = await sourcePlan(imageId, pc);
+      check();
+      let stepped = false;
+      let mismatched = false;
+      for (const expected of plan.line) {
+        if (pc !== expected) { mismatched = true; break; }
+        const result = await client.step();
+        check();
+        if (result.pc === undefined) return result;
+        pc = result.pc;
+        stepped = true;
+        if (hasLine && !isOnStartLine(pc)) return { pc };
+      }
+      if (plan.call?.[0] === pc) {
+        if (into) return client.step();
+        const result = await client.runToTemporaryBreakpoint(plan.call[1], 99, native);
+        check();
+        if (result.pc === undefined) return result;
+        pc = result.pc;
+        if (!hasLine || !isOnStartLine(pc)) return result;
+        continue;
+      }
+      if (!hasLine) return { pc };
+      if (!mismatched && !stepped) return { pc };
+      // Branchy condition code can jump within the same source line (e.g.
+      // `if (cond) call();` with a short body, short-circuit operators, or a
+      // call earlier in the line). Only finish once execution really leaves
+      // the starting line or reaches a new DWARF statement.
+      if (!isOnStartLine(pc)) return { pc };
+    }
+    return { pc };
+  }
+
+  // No native image: step or overstep instruction by instruction, but stay on
+  // the starting source line until its statement really completes.
+  let pc = cleanPc;
+  let lastResult: StepResult = { pc };
   for (let stepNum = 0; stepNum < 12; stepNum++) {
+    const at = instructionAt(elf.instructions, pc & ~1);
+    if (!curInst || !at) {
+      const res = await client.step();
+      check();
+      return res;
+    }
+    if (isCall(at)) {
+      if (into) {
+        const res = await client.step();
+        check();
+        return res;
+      }
+      const target = (at.address + at.size) >>> 0;
+      const res = await client.runToTemporaryBreakpoint(target, 99, native);
+      check();
+      if (res.pc === undefined) return res;
+      pc = res.pc;
+      lastResult = res;
+      if (!isOnStartLine(pc)) return res;
+      continue;
+    }
+    if (!startFile || !startLine) {
+      const res = await client.step();
+      check();
+      return res;
+    }
     const res = await client.step();
     check();
     if (res.pc === undefined) return res;
-    lastPc = res.pc;
-    if (!startFile || !startLine) break;
-    const nextInst = instructionAt(elf.instructions, lastPc & ~1);
-    if (!nextInst || nextInst.sourceFile !== startFile || nextInst.sourceLine !== startLine || elf.dwarfStatements?.includes(lastPc)) {
-      break;
-    }
-    if (isCall(nextInst)) {
-      if (into) return client.step();
-      const afterCall = (nextInst.address + nextInst.size) >>> 0;
-      return client.runToTemporaryBreakpoint(afterCall, 99, native);
-    }
+    pc = res.pc;
+    lastResult = res;
+    if (!isOnStartLine(pc)) return res;
   }
-  return { pc: lastPc };
+  return lastResult;
 }
 
 /**

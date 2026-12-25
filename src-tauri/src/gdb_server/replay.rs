@@ -487,7 +487,9 @@ impl Target for ArmReplayTarget {
                             self.running.store(false, Ordering::Relaxed);
                         }
                     }
-                    if body[12] & 4 != 0 {
+                    // C_STEP only starts a step when C_HALT is clear; the
+                    // halt+step write is how C_MASKINTS gets latched.
+                    if body[12] & 4 != 0 && body[12] & 2 == 0 {
                         self.regs.lock().unwrap()[15] += 2;
                         self.memory.lock().unwrap().insert(0xe000_ed30, 1);
                     }

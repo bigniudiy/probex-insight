@@ -30,6 +30,7 @@ nusb = "0.1"
 gimli = { version="0.31", default-features=false, features= ["read", "std"] }
 object = { version="0.36", default-features=false, features= ["read", "compression"] }
 futures-lite = "2"
+libloading = "0.9"
 serialport = "4"
 probex-core = { path = "vendor/probex-backend/crates/probex-core" }
 rv32-breakpoint-step = { path = "vendor/probex-backend/crates/rv32-breakpoint-step", default-features = false }
